@@ -16,16 +16,44 @@ function statement(card, db) {
   let m = now.getMonth();
   if (iso(dayIn(y, m, card.cut_day)) > today()) m--;
   const cut = dayIn(y, m, card.cut_day);
-  const billed = sum(db.expenses.filter(e => e.card_id === card.id && (e.spent_on <= iso(cut) || e.amount < 0)), e => {
+  const billed = billedAt(db.expenses.filter(e => e.card_id === card.id), card, cut);
+  const pending = Math.max(0, Math.round((billed - sum(db.card_payments.filter(p => p.card_id === card.id))) * 100) / 100);
+  const due = new Date(cut); due.setDate(due.getDate() + card.due_days);
+  return { card, pending, due: iso(due), cut: iso(dayIn(y, m + 1, card.cut_day)) };
+}
+
+// Lo facturado hasta un corte (mensualidades MSI incluidas)
+function billedAt(expenses, card, cut) {
+  return sum(expenses.filter(e => e.spent_on <= iso(cut) || e.amount < 0), e => {
     if (e.amount < 0) return +e.amount;
     const [ey, em, ed] = e.spent_on.split('-').map(Number);
     const first = em - 1 + (iso(dayIn(ey, em - 1, card.cut_day)) < iso(new Date(ey, em - 1, ed)) ? 1 : 0);
     const cuts = (cut.getFullYear() - ey) * 12 + cut.getMonth() - first + 1;
     return e.amount * Math.min(cuts, e.msi_months) / e.msi_months;
   });
-  const pending = Math.max(0, Math.round((billed - sum(db.card_payments.filter(p => p.card_id === card.id))) * 100) / 100);
-  const due = new Date(cut); due.setDate(due.getDate() + card.due_days);
-  return { card, pending, due: iso(due), cut: iso(dayIn(y, m + 1, card.cut_day)) };
+}
+
+// Qué hay que pagar antes de fin de mes (offset 0 = este mes, 1 = el próximo)
+function monthPlan(db, offset) {
+  const now = new Date(), y = now.getFullYear();
+  const end = new Date(y, now.getMonth() + offset + 1, 0);
+  const shares = {};
+  const cards = db.cards.map(card => {
+    let k = now.getMonth() + offset + 1, cut, due;
+    do { cut = dayIn(y, k--, card.cut_day); due = new Date(cut); due.setDate(due.getDate() + card.due_days); } while (due > end);
+    const spent = db.expenses.filter(e => e.card_id === card.id), paid = db.card_payments.filter(p => p.card_id === card.id);
+    const amount = Math.max(0, Math.round((billedAt(spent, card, cut) - sum(paid)) * 100) / 100);
+    if (amount) db.v_person_receivable.forEach(p => {
+      const share = billedAt(spent.filter(e => e.person_id === p.person_id), card, cut) - sum(paid.filter(x => x.person_id === p.person_id));
+      shares[p.person_id] = (shares[p.person_id] || 0) + Math.max(0, share);
+    });
+    return { card, amount, due: iso(due), cut: iso(cut) };
+  }).filter(x => x.amount > 0).sort((a, b) => a.due.localeCompare(b.due));
+  // Solo se resta la parte de cada persona que entra en este pago
+  const people = db.v_person_receivable.map(p => ({ name: p.name, amount: Math.round(Math.max(0, Math.min(p.owes_me, shares[p.person_id] || 0)) * 100) / 100 })).filter(p => p.amount);
+  const total = sum(cards), collect = sum(people), saved = sum(db.v_account_balance, a => a.balance);
+  return { cards, people, total, collect, saved, missing: Math.round((total - collect - saved) * 100) / 100,
+    others: sum(db.v_person_receivable, p => Math.max(0, p.owes_me)) - collect };
 }
 
 function payments(db) {
@@ -48,6 +76,16 @@ export const views = {
     <div class="grid">${stat('Disponible tras deudas', balance - debt)}${stat('Ingresos del mes', inc, 'g')}${stat('Mis gastos del mes', exp)}${stat('Deuda en tarjetas', debt, 'r')}</div>
     <div class="grid" style="margin-top:14px">${[['c1','Ingresos y mis gastos'],['c2','Gastos del mes por categoría'],['c3','Evolución de la deuda'],['c4','Gasto mensual total']].map(([id, t]) => `<div class="box">${t}<canvas id="${id}"></canvas></div>`).join('')}</div>
     <h2>Próximos pagos</h2>${list(payments(db))}<h2>Movimientos recientes</h2>${list(last(db.expenses, 'spent_on').slice(0, 5).map(e => movement(e, db)))}`;
+  }],
+  mes: ['Este mes', db => {
+    const offset = Number(filters.mes || 0), p = monthPlan(db, offset);
+    return `<div class="head"><h1>¿Qué tengo que pagar?</h1><select data-filter="mes" aria-label="Mes" style="width:auto"><option value="0">Este mes</option><option value="1" ${offset ? 'selected' : ''}>Próximo mes</option></select></div>
+    <div class="box">${p.missing > 0 ? 'Te falta juntar' : 'Te alcanza. Te sobran'}<b class="hero ${p.missing > 0 ? 'r' : 'g'}">${money(Math.abs(p.missing))}</b></div>
+    <div class="grid" style="margin-top:14px">${stat('Pagos de tarjetas', p.total, 'r')}${stat('Menos: te deben de este pago', p.collect, 'g')}${stat('Menos: guardado en cuentas', p.saved, 'g')}</div>
+    <h2>Tarjetas por pagar</h2>${list(p.cards.map(x => row(`${x.card.bank} ${x.card.name}`, `Corte ${x.cut}, límite de pago ${x.due}${x.due < today() ? ' (vencido)' : ''}`, money(x.amount))))}
+    <h2>Quién te debe pagar</h2>${list(p.people.map(x => row(x.name, 'Parte de este pago', money(x.amount))))}
+    ${p.others > 0.009 ? `<p>Además te deben ${money(p.others)} que no corresponde a este pago y no se restó.</p>` : ''}
+    <h2>Lo que tienes guardado</h2>${list(db.v_account_balance.map(a => row(a.name, '', money(a.balance))))}`;
   }],
   tarjetas: ['Tarjetas', db => `<div class="head"><h1>Tarjetas</h1>${addBtn('cards', 'Agregar tarjeta')}</div><div class="grid">${list(db.v_card_summary.map(c =>
     `<button class="card" data-card="${c.id}" style="background:linear-gradient(135deg,${esc(c.color)},#151827)"><span>${esc(c.bank)}<br>${esc(c.name)}</span><span>•••• ${esc(c.last4 || '····')}</span><span>Usado ${money(c.used)} de ${money(c.credit_limit)}<span class="bar" style="display:block"><i style="width:${Math.max(0, Math.min(c.utilization, 100))}%"></i></span></span></button>`))}</div>
